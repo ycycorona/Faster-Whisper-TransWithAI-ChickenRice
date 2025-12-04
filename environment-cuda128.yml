@@ -22,6 +22,12 @@ dependencies:
       # CTranslate2 for CUDA 12
       - ctranslate2>=4.5.0
 
+      # GPU runtime (CUDA 12.8 build)
+      - onnxruntime-gpu==1.18.0
+
+      # Pin numpy to 1.x to satisfy onnxruntime-gpu (avoids numpy 2.x ABI break)
+      - numpy==1.26.4
+
       # faster-whisper and related
       - faster-whisper>=1.0.0
 
