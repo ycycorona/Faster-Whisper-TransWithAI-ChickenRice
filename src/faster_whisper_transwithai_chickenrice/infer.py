@@ -471,6 +471,72 @@ class Inference:
         self.vad_injected = True
         logger.info(_("info.vad_activated", threshold=vad_config.threshold))
 
+    @staticmethod
+    def _build_segments(_segments) -> list[Segment]:
+        """Convert whisper segments to internal Segment list with ms timestamps."""
+        segments = []
+        for _segment in _segments:
+            segment = Segment(
+                start=int(_segment.start * 1_000),
+                end=int(_segment.end * 1_000),
+                text=_segment.text.strip(),
+            )
+            segments.append(segment)
+            logger.debug(f"[{SubWriter.lrc_timestamp(segment.start)} --> "
+                         f"{SubWriter.lrc_timestamp(segment.end)}] {segment.text}")
+        return segments
+
+    @staticmethod
+    def _has_invalid_timestamps(segments: list[Segment], duration_ms: int, slack_ms: int = 5_000) -> tuple[bool, str]:
+        """
+        Detect obviously wrong timestamps (negative/unsorted/outside media length).
+        Returns (is_invalid, reason).
+        """
+        prev_start = -1
+        for idx, seg in enumerate(segments):
+            if seg.start < 0 or seg.end < 0:
+                return True, f"negative timestamp at segment {idx + 1}"
+            if seg.end < seg.start:
+                return True, f"end before start at segment {idx + 1}"
+            if prev_start > seg.start:
+                return True, f"non-monotonic start at segment {idx + 1}"
+            if duration_ms and seg.end > duration_ms + slack_ms:
+                return True, f"segment {idx + 1} exceeds media duration"
+            prev_start = seg.start
+        return False, ""
+
+    @staticmethod
+    def _sanitize_segments(segments: list[Segment], duration_ms: int, slack_ms: int = 5_000) -> list[Segment]:
+        """
+        Clamp negative/unsorted/out-of-bounds timestamps to keep outputs safe.
+        """
+        fixed: list[Segment] = []
+        prev_end = 0
+        limit = duration_ms + slack_ms if duration_ms else None
+
+        for idx, seg in enumerate(segments):
+            start = max(0, seg.start)
+            end = max(start, seg.end)
+
+            if start < prev_end:
+                logger.warning(f"Adjusting non-monotonic start at segment {idx + 1}: {start} -> {prev_end}")
+                start = prev_end
+                if end < start:
+                    end = start
+
+            if limit and start > limit:
+                logger.warning(f"Dropping segment {idx + 1} starting beyond media duration: {start}ms > {limit}ms")
+                continue
+
+            if limit and end > limit:
+                logger.warning(f"Clamping segment {idx + 1} end to media duration: {end} -> {limit}")
+                end = limit
+
+            fixed.append(Segment(start=start, end=end, text=seg.text))
+            prev_end = max(prev_end, end)
+
+        return fixed
+
     def generates(self, base_dirs):
         if len(base_dirs) == 0:
             logger.warning(_("warnings.provide_directories"))
@@ -520,8 +586,10 @@ class Inference:
             for i, task in enumerate(tasks):
                 logger.info(_("info.translating", current=i + 1, total=len(tasks), path=task.audio_path))
 
+                used_batched = batched_model is not None and batch_size_to_use > 0
+
                 # Use batched or regular inference
-                if batched_model and batch_size_to_use > 0:
+                if used_batched:
                     # Use auto-retry with batch size reduction on OOM
                     # This mimics HuggingFace Accelerate's find_executable_batch_size behavior
                     try:
@@ -541,11 +609,35 @@ class Inference:
                             task.audio_path,
                             **self.generation_config,
                         )
+                        used_batched = False
                 else:
                     _segments, info = model.transcribe(
                         task.audio_path,
                         **self.generation_config,
                     )
+
+                duration_ms = int(info.duration * 1_000) if info and info.duration else 0
+
+                # Convert to internal segments for validation/merging
+                segments = self._build_segments(_segments)
+
+                # Batched inference偶发时间轴异常；发现异常则退回非批处理重跑
+                invalid, reason = self._has_invalid_timestamps(segments, duration_ms)
+                if invalid and used_batched:
+                    logger.warning(f"Detected invalid timestamps from batched inference ({reason}); retrying without batching.")
+                    _segments, info = model.transcribe(
+                        task.audio_path,
+                        **self.generation_config,
+                    )
+                    duration_ms = int(info.duration * 1_000) if info and info.duration else 0
+                    segments = self._build_segments(_segments)
+                    used_batched = False
+
+                # 最终兜底：即便非批处理仍有极端时间轴，也进行修正再写文件
+                segments = self._sanitize_segments(segments, duration_ms)
+                invalid_after_fix, reason_after_fix = self._has_invalid_timestamps(segments, duration_ms)
+                if invalid_after_fix:
+                    logger.warning(f"Timestamps still look suspicious after sanitization ({reason_after_fix}); proceeding with clamped values.")
 
                 if info.duration == info.duration_after_vad or info.duration_after_vad == 0:
                     logger.info(_("info.duration", duration=format_duration(info.duration)))
@@ -555,17 +647,6 @@ class Inference:
                         original=format_duration(info.duration),
                         filtered=format_duration(info.duration_after_vad),
                         percent=format_percentage(rate)))
-
-                segments = []
-                for _segment in _segments:
-                    segment = Segment(
-                        start=int(_segment.start*1_000),
-                        end=int(_segment.end*1_000),
-                        text=_segment.text.strip(),
-                    )
-                    segments.append(segment)
-                    logger.debug(f"[{SubWriter.lrc_timestamp(segment.start)} --> "
-                               f"{SubWriter.lrc_timestamp(segment.end)}] {segment.text}")
 
                 segments = merge_segments(segments)
                 os.makedirs(os.path.dirname(task.sub_prefix), exist_ok=True)
