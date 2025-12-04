@@ -16,16 +16,16 @@
 ## 准备环境
 前置：Ubuntu 20.04/22.04，`nvidia-smi` 可用，`sudo apt-get install ffmpeg`，Python 3.10，联网可下模型。
 
-### 方案 A：conda（推荐，自动带 CUDA runtime）
+### 方案 A：conda / mamba（推荐，自动带 CUDA runtime）
 ```bash
 # 依据驱动选择 CUDA 版：11.8 / 12.2 / 12.8
-conda env create -f environment-cuda122.yml
+mamba env create -f environment-cuda122.yml   # 没装 mamba 时用 conda env create
 conda activate faster-whisper-cu122
 
 # 安装匹配 CUDA 的 ONNX Runtime GPU：
 #   CUDA 11.8 -> onnxruntime-gpu==1.17.1
 #   CUDA 12.2/12.8 -> onnxruntime-gpu==1.18.0
-pip install 'onnxruntime-gpu==1.18.0'  # CUDA 11.8 请改 1.17.1
+mamba install -n faster-whisper-cu122 'onnxruntime-gpu==1.18.0'  # CUDA 11.8 请改 1.17.1；没装 mamba 用 pip
 ```
 
 ### 方案 B：Python venv
