@@ -506,15 +506,19 @@ class Inference:
         return False, ""
 
     @staticmethod
-    def _sanitize_segments(segments: list[Segment], duration_ms: int, slack_ms: int = 5_000) -> list[Segment]:
+    def _sanitize_segments(segments: list[Segment], duration_ms: int, slack_ms: int = 5_000) -> tuple[list[Segment], bool]:
         """
         Clamp negative/unsorted/out-of-bounds timestamps to keep outputs safe.
+        Returns (sanitized_segments, modified_flag).
         """
         fixed: list[Segment] = []
         prev_end = 0
         limit = duration_ms + slack_ms if duration_ms else None
+        modified = False
 
-        for idx, seg in enumerate(segments):
+        # Sort first; batched输出在极少数情况下可能未按时间排序
+        for idx, seg in enumerate(sorted(segments, key=lambda s: s.start)):
+            orig_start, orig_end = seg.start, seg.end
             start = max(0, seg.start)
             end = max(start, seg.end)
 
@@ -526,16 +530,20 @@ class Inference:
 
             if limit and start > limit:
                 logger.warning(f"Dropping segment {idx + 1} starting beyond media duration: {start}ms > {limit}ms")
+                modified = True
                 continue
 
             if limit and end > limit:
                 logger.warning(f"Clamping segment {idx + 1} end to media duration: {end} -> {limit}")
                 end = limit
 
+            if start != orig_start or end != orig_end:
+                modified = True
+
             fixed.append(Segment(start=start, end=end, text=seg.text))
             prev_end = max(prev_end, end)
 
-        return fixed
+        return fixed, modified
 
     def generates(self, base_dirs):
         if len(base_dirs) == 0:
@@ -621,21 +629,27 @@ class Inference:
                 # Convert to internal segments for validation/merging
                 segments = self._build_segments(_segments)
 
-                # Batched inference偶发时间轴异常；发现异常则退回非批处理重跑
-                invalid, reason = self._has_invalid_timestamps(segments, duration_ms)
-                if invalid and used_batched:
-                    logger.warning(f"Detected invalid timestamps from batched inference ({reason}); retrying without batching.")
+                # 先修正异常时间轴；能修就继续保持批处理，修不动再退回单条
+                segments, sanitized = self._sanitize_segments(segments, duration_ms)
+                invalid_after_fix, reason_after_fix = self._has_invalid_timestamps(segments, duration_ms)
+
+                if used_batched and invalid_after_fix:
+                    logger.warning(f"Batched inference timestamps still invalid after sanitization ({reason_after_fix}); retrying without batching.")
                     _segments, info = model.transcribe(
                         task.audio_path,
                         **self.generation_config,
                     )
                     duration_ms = int(info.duration * 1_000) if info and info.duration else 0
                     segments = self._build_segments(_segments)
+                    segments, sanitized = self._sanitize_segments(segments, duration_ms)
+                    invalid_after_fix, reason_after_fix = self._has_invalid_timestamps(segments, duration_ms)
                     used_batched = False
+                    batched_model = None
+                    batch_size_to_use = 0
 
-                # 最终兜底：即便非批处理仍有极端时间轴，也进行修正再写文件
-                segments = self._sanitize_segments(segments, duration_ms)
-                invalid_after_fix, reason_after_fix = self._has_invalid_timestamps(segments, duration_ms)
+                if sanitized and used_batched:
+                    logger.warning("Batched inference timestamps were sanitized (negative/unsorted/clamped); keeping batched output for speed.")
+
                 if invalid_after_fix:
                     logger.warning(f"Timestamps still look suspicious after sanitization ({reason_after_fix}); proceeding with clamped values.")
 
